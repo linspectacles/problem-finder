@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "id": "linspectacles-problem-finder",
+  "name": "Problem Finder",
+  "version": "0.0.8",
+  "author": "brunonlinespace",
+  "editor": "brunonlinespace",
+  "publisher": "brunonlinespace",
+  "order": 65,
+  "entrypoint": "problem_finder/applet.py",
+  "factory": "create_applet",
+  "standalone": "standalone.py",
+  "description": "Read-only explicit global scan of the Problem Finder catalogue, with one searchable/filterable inventory, persistent favourites, Metadata Details, findings counter, and Kernel Ring Buffer-style in-place privileged inspection with per-check helper provenance.",
+  "platforms": [
+    "linux"
+  ],
+  "read_only": true,
+  "privileged_helper": {
+    "schema": 1,
+    "id": "linspectacles-problem-finder",
+    "name": "Problem Finder Privileged Helper",
+    "version": "0.0.2",
+    "protocol": 1,
+    "publisher": "brunonlinespace",
+    "payload": "problem_finder/privileged/linspectacles-problem-finder-helper",
+    "install_path": "/usr/libexec/linspectacles-problem-finder-helper",
+    "sha256": "e2aa581889717b4b134a61d0356e5bd0104e11b6a2cd39f1a08afa14e58bc934",
+    "session_model": "in_place_ephemeral",
+    "read_only": true,
+    "capabilities": [
+      {
+        "id": "linspectacles_problem_finder_sensitive_checks",
+        "label": "Problem Finder privilege-sensitive checks",
+        "standard": "Runs the complete Problem Finder catalogue with ordinary access.",
+        "elevated": "While in-place privilege is active, the same global scan acquires the fixed privilege-sensitive checks through the verified root-owned helper.",
+        "kind": "expanded"
+      }
+    ]
+  },
+  "organization_id": "linspectacles",
+  "organization_url": "https://github.com/linspectacles/",
+  "repository": "https://github.com/linspectacles/problem-finder"
+}

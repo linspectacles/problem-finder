@@ -1,0 +1,486 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+# LinSpectacles Problem Finder - privileged read-only collector
+# Copyright (C) 2026 brunonlinespace
+# GPL-3.0-or-later
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HELPER_ID = "linspectacles-problem-finder"
+HELPER_VERSION = "0.0.2"
+PROTOCOL = 1
+NEAR_LIMIT_PERCENT = 90.0
+OOM_RE = re.compile(r"out of memory|oom-kill|killed process|memory cgroup out of memory", re.I)
+RESTRICTED_RE = re.compile(
+    r"permission denied|operation not permitted|access denied|insufficient permissions|not permitted",
+    re.I,
+)
+SYSTEMD_UNAVAILABLE_RE = re.compile(
+    r"not been booted with systemd|failed to connect to bus|systemd.*not.*running",
+    re.I,
+)
+ALLOWED_IDS = frozenset({
+    "high_priority_journal", "kernel_warnings", "oom_markers", "coredump_records",
+    "persistent_kernel_problems", "inotify_watch_pressure", "inotify_instance_pressure",
+    "process_fd_near", "process_fd_exhausted",
+})
+CHECK_SCOPES = {
+    "high_priority_journal": "Current boot",
+    "kernel_warnings": "Current boot",
+    "oom_markers": "Current boot",
+    "coredump_records": "Retained records",
+    "persistent_kernel_problems": "Retained records",
+    "inotify_watch_pressure": "Current state",
+    "inotify_instance_pressure": "Current state",
+    "process_fd_near": "Current state",
+    "process_fd_exhausted": "Current state",
+}
+TRUSTED_COMMAND_PATHS = {
+    "journalctl": ("/usr/bin/journalctl", "/bin/journalctl"),
+    "dmesg": ("/usr/bin/dmesg", "/bin/dmesg"),
+    "coredumpctl": ("/usr/bin/coredumpctl", "/bin/coredumpctl"),
+}
+
+
+def _trusted_executable(name):
+    for path in TRUSTED_COMMAND_PATHS.get(name, ()):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_uid != 0 or (st.st_mode & 0o022) or not os.access(path, os.X_OK):
+            continue
+        return path
+    return None
+
+
+def _run(args, timeout=15):
+    if not args:
+        return "unavailable", None, "", "", "Command not available: unknown"
+    executable = _trusted_executable(str(args[0]))
+    if executable is None:
+        return "unavailable", None, "", "", f"Trusted command not available: {args[0]}"
+    command = [executable] + [str(x) for x in args[1:]]
+    try:
+        c = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "failed", None, "", "", f"Command timed out after {timeout} seconds."
+    except OSError as exc:
+        return "failed", None, "", "", str(exc)
+    stderr = (c.stderr or "").strip()
+    combined = f"{c.stdout or ''}\n{stderr}"
+    state = "observed"
+    note = ""
+    if RESTRICTED_RE.search(combined):
+        state = "failed"
+        note = stderr or "Access was restricted."
+    elif SYSTEMD_UNAVAILABLE_RE.search(combined):
+        state = "unavailable"
+        note = stderr or "systemd manager unavailable."
+    return state, c.returncode, c.stdout or "", c.stderr or "", note
+
+
+def _read_text(path):
+    path = Path(path)
+    try:
+        return "observed", path.read_text(encoding="utf-8", errors="replace"), ""
+    except FileNotFoundError:
+        return "unavailable", None, f"{path} is not available."
+    except PermissionError as exc:
+        return "failed", None, f"Access restricted: {exc}"
+    except OSError as exc:
+        return "failed", None, str(exc)
+
+
+def _json_objects(text):
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    records = []
+    for line in text.splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            records.append(value)
+        elif isinstance(value, list):
+            records.extend(item for item in value if isinstance(item, dict))
+    return records
+
+
+def _messages(text, limit=30):
+    out = []
+    for obj in _json_objects(text):
+        msg = obj.get("MESSAGE", "")
+        if isinstance(msg, list):
+            msg = " ".join(str(v) for v in msg)
+        msg = str(msg).strip()
+        if msg:
+            out.append(msg)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _record(cid, state="observed", value="0", issues=0, source="", evidence="", note="", scope=None):
+    return {
+        "id": cid,
+        "state": state,
+        "value": str(value),
+        "issues": int(issues or 0) if state == "observed" else 0,
+        "source": source,
+        "evidence": evidence,
+        "note": note,
+        "scope": CHECK_SCOPES.get(cid, "Current state") if scope is None else scope,
+        "access": "Privileged Helper",
+    }
+
+
+def _normalize_record(record):
+    record = dict(record or {})
+    note = str(record.get("note") or "")
+    state = str(record.get("state") or "failed").lower()
+    if state in {"failed", "unavailable"} and (
+        RESTRICTED_RE.search(note) or "access restricted" in note.lower()
+    ):
+        record["state"] = "restricted"
+        record["value"] = "Restricted"
+        record["issues"] = 0
+    record["access"] = "Privileged Helper"
+    return record
+
+
+def _failure_note(state, rc, err, note):
+    if note:
+        return note
+    if err and str(err).strip():
+        return str(err).strip()
+    if rc not in (0, None):
+        return f"Exit status {rc}"
+    return "Acquisition failed."
+
+
+def _high_priority(cid):
+    source = "journalctl -b 0 -p err..alert --no-pager -o json -n 200"
+    st, rc, out, err, note = _run(["journalctl", "-b", "0", "-p", "err..alert", "--no-pager", "-o", "json", "-n", "200"], 12)
+    if st == "unavailable":
+        return _record(cid, "unavailable", "Unavailable", source=source, note=note)
+    if st == "failed":
+        return _record(cid, "failed", "Failed", source=source, note=note)
+    if rc != 0:
+        return _record(cid, "failed", "Failed", source=source, note=_failure_note(st, rc, err, note))
+    objs = _json_objects(out)
+    return _record(cid, value=str(len(objs)), issues=len(objs), source=source, evidence="\n".join(_messages(out)))
+
+
+def _kernel_warnings(cid):
+    source = "journalctl -k -b 0 -p warning..alert --no-pager -o json -n 200"
+    st, rc, out, err, note = _run(["journalctl", "-k", "-b", "0", "-p", "warning..alert", "--no-pager", "-o", "json", "-n", "200"], 12)
+    if st == "observed" and rc == 0:
+        objs = _json_objects(out)
+        return _record(cid, value=str(len(objs)), issues=len(objs), source=source, evidence="\n".join(_messages(out)), scope="Current boot")
+    fallback = "dmesg --level=warn,err,crit,alert,emerg --color=never --ctime"
+    ds, drc, dout, derr, dnote = _run(["dmesg", "--level=warn,err,crit,alert,emerg", "--color=never", "--ctime"], 8)
+    if ds == "observed" and drc == 0:
+        lines = [x for x in dout.splitlines() if x.strip()]
+        return _record(cid, value=str(len(lines)), issues=len(lines), source=fallback, evidence="\n".join(lines[:30]), note="Kernel journal source was unavailable; dmesg fallback used.", scope="Current ring buffer")
+    state = "unavailable" if st == "unavailable" and ds == "unavailable" else "failed"
+    r_note = _failure_note(st, rc, err, note) if not (st == "observed" and rc == 0) else ""
+    d_note = _failure_note(ds, drc, derr, dnote) if not (ds == "observed" and drc == 0) else ""
+    return _record(cid, state, "Unavailable" if state == "unavailable" else "Failed", source=source + "; " + fallback, note="; ".join(x for x in (r_note, d_note) if x), scope="Current boot")
+
+
+def _oom(cid):
+    source = "journalctl -k -b 0 -o json -n 5000; /proc/vmstat:oom_kill"
+    st, rc, out, err, note = _run(["journalctl", "-k", "-b", "0", "--no-pager", "-o", "json", "-n", "5000"], 15)
+    journal_ok = st == "observed" and rc == 0
+    messages = []
+    if journal_ok:
+        for obj in _json_objects(out):
+            msg = obj.get("MESSAGE", "")
+            if isinstance(msg, list):
+                msg = " ".join(str(v) for v in msg)
+            if OOM_RE.search(str(msg)):
+                messages.append(str(msg).strip())
+    vm_state, vm_text, vm_note = _read_text("/proc/vmstat")
+    vm = None
+    if vm_state == "observed" and vm_text:
+        for line in vm_text.splitlines():
+            p = line.split()
+            if len(p) == 2 and p[0] == "oom_kill":
+                try:
+                    vm = max(0, int(p[1]))
+                except ValueError:
+                    pass
+                break
+    if journal_ok or vm is not None:
+        count = max(len(messages) if journal_ok else 0, vm or 0)
+        ev = [
+            f"Journal explicit OOM-marker messages: {len(messages) if journal_ok else 'Unavailable'}",
+            f"/proc/vmstat oom_kill: {vm if vm is not None else 'Unavailable'}",
+        ] + messages[:30]
+        notes = []
+        if not journal_ok:
+            notes.append(_failure_note(st, rc, err, note))
+        if vm_state != "observed" and vm_note:
+            notes.append(vm_note)
+        return _record(cid, value=str(count), issues=count, source=source, evidence="\n".join(ev), note="; ".join(notes), scope="Current boot")
+    state = "unavailable" if st == "unavailable" and vm_state == "unavailable" else "failed"
+    journal_note = _failure_note(st, rc, err, note)
+    return _record(cid, state, "Unavailable" if state == "unavailable" else "Failed", source=source, note="; ".join(x for x in (journal_note, vm_note) if x), scope="Current boot")
+
+
+def _coredumps(cid):
+    source = "coredumpctl --no-pager --json=short list"
+    st, rc, out, err, note = _run(["coredumpctl", "--no-pager", "--json=short", "list"], 12)
+    if st == "unavailable":
+        return _record(cid, "unavailable", "Unavailable", source=source, note=note, scope="Retained records")
+    if st == "failed":
+        return _record(cid, "failed", "Failed", source=source, note=note, scope="Retained records")
+    if rc == 0:
+        recs = _json_objects(out)
+        if recs:
+            ev = []
+            for obj in recs[:30]:
+                parts = [f"{k}={obj.get(k)}" for k in ("time", "pid", "uid", "signal", "exe", "comm") if obj.get(k) not in (None, "")]
+                if parts:
+                    ev.append(" | ".join(parts))
+            return _record(cid, value=str(len(recs)), issues=len(recs), source=source, evidence="\n".join(ev), scope="Retained records")
+        if not (out or "").strip():
+            return _record(cid, value="0", issues=0, source=source, scope="Retained records")
+    fs, frc, fout, ferr, fnote = _run(["coredumpctl", "--no-pager", "--no-legend", "list"], 12)
+    if fs == "observed" and frc == 0:
+        lines = [x for x in fout.splitlines() if x.strip()]
+        return _record(cid, value=str(len(lines)), issues=len(lines), source="coredumpctl --no-pager --no-legend list", evidence="\n".join(lines[:30]), scope="Retained records")
+    state = "unavailable" if st == "unavailable" and fs == "unavailable" else "failed"
+    return _record(cid, state, "Unavailable" if state == "unavailable" else "Failed", source=source, note="; ".join(x for x in (_failure_note(st, rc, err, note), _failure_note(fs, frc, ferr, fnote)) if x), scope="Retained records")
+
+
+def _pstore(cid):
+    roots = (Path("/sys/fs/pstore"), Path("/var/lib/systemd/pstore"))
+    records, notes, readable = [], [], 0
+    for root in roots:
+        if not root.exists():
+            notes.append(f"{root}: not present")
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+            readable += 1
+        except PermissionError as exc:
+            notes.append(f"{root}: access restricted: {exc}")
+            continue
+        except OSError as exc:
+            notes.append(f"{root}: {exc}")
+            continue
+        for path in entries:
+            try:
+                if path.is_file():
+                    records.append((str(path), path.stat().st_size))
+            except OSError as exc:
+                notes.append(f"{path}: {exc}")
+    source = "/sys/fs/pstore; /var/lib/systemd/pstore"
+    if readable == 0:
+        return _record(cid, "unavailable", "Unavailable", source=source, note="; ".join(notes) or "No readable pstore location is available.", scope="Retained records")
+    return _record(cid, value=str(len(records)), issues=len(records), source=source, evidence="\n".join(f"{p} ({s:,} bytes)" for p, s in records[:50]), note="; ".join(notes), scope="Retained records")
+
+
+def _scan_inotify():
+    s1, t1, n1 = _read_text("/proc/sys/fs/inotify/max_user_watches")
+    s2, t2, n2 = _read_text("/proc/sys/fs/inotify/max_user_instances")
+    if s1 != "observed" or s2 != "observed":
+        state = "unavailable" if "unavailable" in {s1, s2} else "failed"
+        return state, None, "; ".join(x for x in (n1, n2) if x)
+    try:
+        max_watches = int((t1 or "").strip())
+        max_instances = int((t2 or "").strip())
+    except ValueError as exc:
+        return "failed", None, str(exc)
+    watches = defaultdict(int)
+    instances = defaultdict(int)
+    unreadable = 0
+    try:
+        procdirs = list(Path("/proc").iterdir())
+    except OSError as exc:
+        return "failed", None, str(exc)
+    for procdir in procdirs:
+        if not procdir.name.isdigit():
+            continue
+        st, status, _ = _read_text(procdir / "status")
+        if st != "observed" or not status:
+            continue
+        uid = None
+        for line in status.splitlines():
+            if line.startswith("Uid:"):
+                try:
+                    uid = int(line.split()[1])
+                except Exception:
+                    pass
+                break
+        if uid is None:
+            continue
+        try:
+            entries = list((procdir / "fdinfo").iterdir())
+        except OSError:
+            unreadable += 1
+            continue
+        for info in entries:
+            try:
+                text = info.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            count = sum(1 for line in text.splitlines() if line.startswith("inotify "))
+            if count:
+                watches[uid] += count
+                instances[uid] += 1
+    return "observed", {"watches": watches, "instances": instances, "max_watches": max_watches, "max_instances": max_instances, "unreadable": unreadable}, ""
+
+
+def _inotify(cid):
+    state, data, note = _scan_inotify()
+    source = "/proc/*/fdinfo/*; /proc/sys/fs/inotify/max_user_*"
+    if state != "observed":
+        return _record(cid, state, "Unavailable" if state == "unavailable" else "Failed", source=source, note=note, scope="Current state")
+    key = "watches" if cid == "inotify_watch_pressure" else "instances"
+    maximum = data["max_watches"] if key == "watches" else data["max_instances"]
+    ratios = [(uid, count, count / maximum * 100.0) for uid, count in data[key].items()] if maximum else []
+    worst = max((x[2] for x in ratios), default=0.0)
+    affected = [x for x in ratios if x[2] >= NEAR_LIMIT_PERCENT]
+    ev = "\n".join(f"UID {uid}: {count}/{maximum} ({pct:.2f}%)" for uid, count, pct in sorted(ratios, key=lambda r: r[2], reverse=True)[:30])
+    return _record(cid, value=f"{worst:.1f}% max", issues=len(affected), source=source, evidence=ev, note=f"Per-user LinSpectacles threshold: usage ≥ {NEAR_LIMIT_PERCENT:.0f}%. Unreadable process fdinfo directories: {data['unreadable']}.", scope="Current state")
+
+
+def _fd_rows():
+    rows = []
+    unreadable = 0
+    try:
+        procdirs = list(Path("/proc").iterdir())
+    except OSError as exc:
+        return "failed", [], 0, str(exc)
+    for procdir in procdirs:
+        if not procdir.name.isdigit():
+            continue
+        st, limits, _ = _read_text(procdir / "limits")
+        if st != "observed" or not limits:
+            unreadable += 1
+            continue
+        soft = None
+        for line in limits.splitlines():
+            if line.startswith("Max open files"):
+                tail = line[len("Max open files"):].split()
+                if tail and tail[0] != "unlimited":
+                    try:
+                        soft = int(tail[0])
+                    except ValueError:
+                        pass
+                break
+        if not soft:
+            continue
+        try:
+            count = len(list((procdir / "fd").iterdir()))
+        except OSError:
+            unreadable += 1
+            continue
+        stc, comm, _ = _read_text(procdir / "comm")
+        name = comm.strip() if stc == "observed" and comm else procdir.name
+        rows.append((int(procdir.name), name, count, soft, count / soft * 100.0))
+    return "observed", rows, unreadable, ""
+
+
+def _fd_limit(cid):
+    source = "/proc/<pid>/{fd,limits,comm}"
+    state, rows, unreadable, note = _fd_rows()
+    if state != "observed":
+        return _record(cid, state, "Unavailable" if state == "unavailable" else "Failed", source=source, note=note, scope="Current state")
+    if not rows:
+        return _record(cid, "unavailable", "Unavailable", source=source, note="No readable finite per-process file-descriptor limits were found.", scope="Current state")
+    exhausted = cid.endswith("exhausted")
+    affected = [r for r in rows if (r[2] >= r[3] if exhausted else (r[2] < r[3] and r[4] >= NEAR_LIMIT_PERCENT))]
+    ev = "\n".join(f"PID {p} {n}: {c}/{m} ({pct:.2f}%)" for p, n, c, m, pct in sorted(affected, key=lambda r: r[4], reverse=True)[:100])
+    text = ("Processes at or above their soft RLIMIT_NOFILE." if exhausted else f"LinSpectacles threshold: usage ≥ {NEAR_LIMIT_PERCENT:.0f}% of soft RLIMIT_NOFILE.") + f" Unreadable processes: {unreadable}."
+    return _record(cid, value=str(len(affected)), issues=len(affected), source=source, evidence=ev, note=text, scope="Current state")
+
+
+HANDLERS = {
+    "high_priority_journal": _high_priority,
+    "kernel_warnings": _kernel_warnings,
+    "oom_markers": _oom,
+    "coredump_records": _coredumps,
+    "persistent_kernel_problems": _pstore,
+    "inotify_watch_pressure": _inotify,
+    "inotify_instance_pressure": _inotify,
+    "process_fd_near": _fd_limit,
+    "process_fd_exhausted": _fd_limit,
+}
+
+
+def _checks(request):
+    raw = request.get("ids")
+    if raw is None:
+        ids = sorted(ALLOWED_IDS)
+    elif not isinstance(raw, list):
+        return {"ok": False, "error": "Unsupported fixed Problem Finder check request."}
+    else:
+        ids = [str(x) for x in raw]
+    if not ids or any(cid not in ALLOWED_IDS for cid in ids):
+        return {"ok": False, "error": "Unsupported fixed Problem Finder check request."}
+    rows = []
+    for cid in ids:
+        try:
+            record = HANDLERS[cid](cid)
+        except Exception as exc:
+            record = _record(cid, "failed", "Failed", source="Problem Finder privileged helper", note=f"Fixed operation failed: {exc}")
+        rows.append(_normalize_record(record))
+    return {"ok": True, "records": rows}
+
+
+OPS = {"problem_checks": _checks}
+
+
+def main():
+    if sys.argv[1:] != ["--stdio"]:
+        print("This helper is only available through its fixed stdio protocol.", file=sys.stderr)
+        return 2
+    print(json.dumps({"status": "ready", "protocol": PROTOCOL, "helper_id": HELPER_ID, "helper_version": HELPER_VERSION}), flush=True)
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            print(json.dumps({"ok": False, "error": "Invalid JSON request."}), flush=True)
+            continue
+        op = str(req.get("op") or "")
+        if op == "quit":
+            print(json.dumps({"ok": True, "status": "bye"}), flush=True)
+            return 0
+        handler = OPS.get(op)
+        if handler is None:
+            resp = {"ok": False, "error": "Unsupported fixed operation."}
+        else:
+            try:
+                resp = handler(req)
+            except Exception as exc:
+                resp = {"ok": False, "error": f"Fixed operation failed: {exc}"}
+        print(json.dumps(resp, ensure_ascii=False, separators=(",", ":")), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
