@@ -9,16 +9,16 @@ Current release: **0.0.8**
 Repository: <https://github.com/linspectacles/problem-finder>
 
 <p align="center">
-  <a href="https://github.com/brunonlinespace/brunonlinespace/blob/main/linspectacles/problem-finder.png">
+  <a href="https://github.com/linspectacles/linspectacles/blob/main/screenshots/applets/problem-finder.png">
     <img
-      src="https://raw.githubusercontent.com/brunonlinespace/brunonlinespace/main/linspectacles/problem-finder.png"
+      src="https://raw.githubusercontent.com/linspectacles/linspectacles/main/screenshots/applets/problem-finder.png"
       alt="Problem Finder screenshot"
       width="900"
     >
   </a>
 </p>
 
-## What Problem Finder is
+## Overview
 
 Problem Finder answers a broad but deliberately evidence-bound question: **which conditions in the current system match this fixed catalogue of Linux problem signals, faults, limits, thresholds and recorded events?**
 
@@ -320,7 +320,7 @@ A cgroup-v2 hierarchy must actually be exposed for these checks; the applet does
 
 ### Timekeeping, boot and packages
 
-- `timedatectl` for synchronization state where available.
+- `timedatectl` for synchronisation state where available.
 - conventional `/boot` initramfs/initrd filenames for the running kernel.
 - `dpkg --audit`.
 - `rpm --verifydb`.
@@ -437,6 +437,8 @@ The supplied source is directly runnable on Linux. The Python-side requirements 
 
 Create a local virtual environment if you do not already have the required Python packages in the environment you want to use:
 
+The standalone launcher imports the `linspectacles_problem_finder` package. If your extracted source folder has a different name (for example, `problem-finder-main` after downloading from GitHub), rename it to `linspectacles_problem_finder` first. Run the following commands from its parent directory:
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -447,8 +449,6 @@ python3 linspectacles_problem_finder/standalone.py
 Problem Finder also uses Linux commands and procfs/sysfs/system interfaces listed under **Data sources and acquisition**. Missing optional commands or subsystem interfaces are reflected through the check's **Unavailable**, **Restricted**, or **Failed** status rather than being replaced with invented results.
 
 Privileged inspection is optional. Ordinary scans do not require the helper.
-
-No RPM installation instructions are included in this README.
 
 ## LinSpectacles Hub
 
@@ -469,21 +469,21 @@ linspectacles_problem_finder/
 ├── __init__.py
 ├── applet.json
 ├── LICENSE
-├── standalone.py
 ├── README.md
+├── standalone.py
 └── problem_finder/
     ├── __init__.py
+    ├── _support.py
     ├── applet.py
     ├── collector.py
-    ├── privilege.py
-    ├── _support.py
-    ├── README.md
-    ├── PRIVILEGED.md
-    ├── PRIVILEGED-HELPER-CONTRACT-v1.md
     ├── icon.png
+    ├── privilege.py
+    ├── PRIVILEGED-HELPER-CONTRACT-v1.md
+    ├── PRIVILEGED.md
+    ├── README.md
     └── privileged/
-        ├── linspectacles-problem-finder-helper
-        └── install-helper.sh
+        ├── install-helper.sh
+        └── linspectacles-problem-finder-helper
 ```
 
 `collector.py` contains the fixed 90-check registry and ordinary read-only acquisition paths. `privilege.py` manages the optional verified helper lifecycle without elevating the GUI. `applet.json` declares both the applet identity and the helper contract.
@@ -498,7 +498,7 @@ Favourites and filters never alter acquisition. No persisted UI setting grants m
 
 Problem Finder is intentionally a **cross-subsystem diagnostic catalogue**, not a replacement for the specialist LinSpectacles applets.
 
-When a check points toward a subsystem, the corresponding specialist inspector remains the place for deeper exploration—for example **Systemd Inspector**, **Journal Inspector**, **Kernel Pressure**, **File Handles**, **Mounted Filesystems**, **Block Devices**, **Power & Thermal Inspector**, **Cgroups Inspector**, **IPC Inspector**, **Timekeeping Inspector**, **Initramfs Inspector**, **Coredumps Inspector**, and **Resource Monitor**.
+When a check points toward a subsystem, the corresponding specialist inspector remains the place for deeper exploration—for example **Systemd Inspector**, **Journal Inspector**, **Kernel Pressure**, **File Handles**, **Mounted Filesystems**, **Block Devices**, **Power and Thermal Inspector**, **Cgroups Inspector**, **IPC Inspector**, **Timekeeping Inspector**, **Initramfs Inspector**, **Coredumps Inspector**, and **Resource Monitor**.
 
 Problem Finder answers:
 
@@ -516,6 +516,7 @@ GNU General Public License v3.0 or later. See [`LICENSE`](LICENSE).
 
 - LinSpectacles organisation: <https://github.com/linspectacles/>
 - LinSpectacles Hub: <https://github.com/linspectacles/linspectacles-hub>
+- LinSpectacles Fedora COPR: <https://copr.fedorainfracloud.org/coprs/brunonlinespace/linspectacles/>
 - Repository: <https://github.com/linspectacles/problem-finder>
 - Issues: <https://github.com/linspectacles/problem-finder/issues>
 
