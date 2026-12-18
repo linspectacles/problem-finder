@@ -28,17 +28,21 @@ from PyQt6.QtGui import (
     QTextCursor,
 )
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPushButton,
     QTabWidget,
+    QTableWidget,
     QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
@@ -46,7 +50,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ._support import BaseInspectorTab, MetadataHighlighter, export_records_dialog, metadata_font_qss
-from .collector import CHECKS, CHECK_BY_ID, PRIVILEGED_CHECK_IDS, collect_all
+from .collector import CHECKS, CHECK_BY_ID, PRIVILEGED_CHECK_IDS, collect_selected
 from .privilege import (
     HELPER_PATH,
     PrivilegeClient,
@@ -57,7 +61,7 @@ from .privilege import (
 
 APPLET_ID = "linspectacles-problem-finder"
 APPLET_NAME = "Problem Finder"
-APPLET_VERSION = "0.0.8"
+APPLET_VERSION = "0.0.9"
 APPLET_AUTHOR = "brunonlinespace"
 APPLET_EDITOR = "brunonlinespace"
 APPLET_PUBLISHER = "brunonlinespace"
@@ -198,10 +202,10 @@ Timekeeping, boot, and packages
 Privilege
   Ordinary Scan always runs first and remains the normal acquisition path.
   Privileged mode follows the Kernel Ring Buffer in-place helper lifecycle.
-  When Privileged is On, the global Scan routes only the fixed privilege-sensitive checks through the verified helper.
+  When Privileged is On, the configured Scan routes only enabled privilege-sensitive checks through the verified helper.
   The Problem Finder GUI is never elevated and the helper accepts no arbitrary command or path.
 
-Problem Finder is read-only. Scan is always a global catalogue action; filters and favourites never change which checks are assessed.
+Problem Finder is read-only. Scan assesses the enabled check set; presentation filters and favourites never change which checks are assessed.
 """
 
 
@@ -331,20 +335,22 @@ def _reconcile_privileged_record(ordinary, privileged):
 class ScanWorker(QThread):
     complete = pyqtSignal(object, object, object)
 
-    def __init__(self, privilege=None, parent=None):
+    def __init__(self, check_ids, privilege=None, parent=None):
         super().__init__(parent)
+        self.check_ids = tuple(check_ids or ())
         self.privilege = privilege
 
     def run(self):
         privileged_error = None
         try:
-            rows = collect_all()
+            rows = collect_selected(self.check_ids, access="Ordinary")
             for record in rows:
                 record["helper_consulted"] = False
                 record["result_source"] = "Ordinary acquisition"
-            if self.privilege is not None and self.privilege.enabled:
+            helper_ids = sorted(PRIVILEGED_CHECK_IDS.intersection(self.check_ids))
+            if self.privilege is not None and self.privilege.enabled and helper_ids:
                 response = self.privilege.request(
-                    "problem_checks", timeout=45.0, ids=sorted(PRIVILEGED_CHECK_IDS)
+                    "problem_checks", timeout=45.0, ids=helper_ids
                 )
                 if not response or response.get("ok") is not True:
                     privileged_error = (
@@ -374,6 +380,7 @@ class ProblemFinderOptionsDialog(QDialog):
     def __init__(self, owner, initial_tab=0):
         super().__init__(owner)
         self.owner = owner
+        self.checks_changed = False
         self.setWindowTitle("Options — Problem Finder")
         self.resize(980, 720)
 
@@ -381,7 +388,7 @@ class ProblemFinderOptionsDialog(QDialog):
         tabs = QTabWidget()
         root.addWidget(tabs, 1)
 
-        # Appearance — copied from the established Boot Timing treatment.
+        # Configuration — existing display controls plus the findings-only presentation filter.
         appearance_page = QWidget()
         appearance_layout = QVBoxLayout(appearance_page)
         appearance_layout.setContentsMargins(12, 12, 12, 12)
@@ -393,8 +400,8 @@ class ProblemFinderOptionsDialog(QDialog):
 
         appearance_note = QLabel(
             "Choose how the Problem Finder inventory and Metadata Details panes are arranged. "
-            "Shortcuts: Shift+F5 runs Scan/Scan Again, Ctrl+L toggles Horizontal/Vertical, "
-            "F3 shows or hides Metadata Details, and Ctrl+/ opens Options. "
+            "Shortcuts: Shift+F5 runs Scan/Scan Again, Ctrl+F toggles findings-only presentation, "
+            "Ctrl+L toggles Horizontal/Vertical, F3 shows or hides Metadata Details, and Ctrl+/ opens Options. "
             "These Problem Finder settings are remembered."
         )
         appearance_note.setWordWrap(True)
@@ -415,6 +422,11 @@ class ProblemFinderOptionsDialog(QDialog):
         self.metadata_checkbox.toggled.connect(self._metadata_visibility_changed)
         appearance_layout.addWidget(self.metadata_checkbox)
 
+        self.findings_only_checkbox = QCheckBox("Show only checks with findings")
+        self.findings_only_checkbox.setChecked(owner.show_findings_only)
+        self.findings_only_checkbox.toggled.connect(self._findings_only_changed)
+        appearance_layout.addWidget(self.findings_only_checkbox)
+
         inventory_heading = QLabel("Inventory meanings")
         ihf = inventory_heading.font(); ihf.setBold(True); inventory_heading.setFont(ihf)
         appearance_layout.addWidget(inventory_heading)
@@ -430,7 +442,63 @@ class ProblemFinderOptionsDialog(QDialog):
         appearance_layout.addWidget(inventory_note)
 
         appearance_layout.addStretch(1)
-        tabs.addTab(appearance_page, "Appearance")
+        tabs.addTab(appearance_page, "Configuration")
+
+        # Checks — adapted from Hub Configuration -> Applets enable/disable treatment.
+        checks_page = QWidget()
+        checks_layout = QVBoxLayout(checks_page)
+        checks_layout.setContentsMargins(12, 12, 12, 12)
+        checks_layout.setSpacing(10)
+
+        checks_heading = QLabel("Problem Finder Checks")
+        checks_heading_font = checks_heading.font()
+        checks_heading_font.setBold(True)
+        checks_heading.setFont(checks_heading_font)
+        checks_layout.addWidget(checks_heading)
+
+        checks_note = QLabel(
+            "Enable or disable individual Problem Finder checks. Disabled checks are not scanned and do not appear "
+            "in the main inventory. All 90 checks are enabled by default. This selection is remembered."
+        )
+        checks_note.setWordWrap(True)
+        checks_layout.addWidget(checks_note)
+
+        self.check_filter = QLineEdit()
+        self.check_filter.setPlaceholderText("Search checks...")
+        self.check_filter.setClearButtonEnabled(True)
+        self.check_filter.textChanged.connect(self._refresh_checks_table)
+        checks_layout.addWidget(self.check_filter)
+
+        self.checks_table = QTableWidget(0, 4)
+        self.checks_table.setHorizontalHeaderLabels(["Check", "Enabled", "Category", "Class"])
+        self.checks_table.verticalHeader().setVisible(False)
+        self.checks_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.checks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.checks_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
+        self.checks_table.itemChanged.connect(self._check_item_changed)
+        checks_header = self.checks_table.horizontalHeader()
+        checks_header.setStretchLastSection(False)
+        checks_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 4):
+            checks_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        checks_layout.addWidget(self.checks_table, 1)
+
+        checks_controls = QHBoxLayout()
+        enable_all_btn = QPushButton("Enable All")
+        enable_all_btn.clicked.connect(lambda: self._set_all_checks_enabled(True))
+        checks_controls.addWidget(enable_all_btn)
+        disable_all_btn = QPushButton("Disable All")
+        disable_all_btn.clicked.connect(lambda: self._set_all_checks_enabled(False))
+        checks_controls.addWidget(disable_all_btn)
+        self.checks_status_label = QLabel()
+        checks_controls.addWidget(self.checks_status_label)
+        checks_controls.addStretch(1)
+        checks_layout.addLayout(checks_controls)
+
+        tabs.addTab(checks_page, "Checks")
+        self._refresh_checks_table()
 
         # Helper — copy the Kernel Ring Buffer privileged-helper treatment.
         helper_page = QWidget()
@@ -602,6 +670,59 @@ class ProblemFinderOptionsDialog(QDialog):
         tabs.setCurrentIndex(max(0, min(int(initial_tab), tabs.count() - 1)))
         self._refresh_helper_ui()
 
+    def _findings_only_changed(self, checked):
+        self.owner.set_findings_only(bool(checked), persist=True)
+
+    def _refresh_checks_table(self, *_):
+        query = self.check_filter.text().strip().casefold() if hasattr(self, "check_filter") else ""
+        checks = sorted(CHECKS, key=lambda check: check.label.casefold())
+        if query:
+            checks = [
+                check for check in checks
+                if query in " ".join((check.label, check.category, check.result_class, check.id)).casefold()
+            ]
+        self.checks_table.blockSignals(True)
+        try:
+            self.checks_table.setRowCount(len(checks))
+            for row, check in enumerate(checks):
+                name_item = QTableWidgetItem(check.label)
+                name_item.setData(Qt.ItemDataRole.UserRole, check.id)
+                self.checks_table.setItem(row, 0, name_item)
+
+                enabled_item = QTableWidgetItem("")
+                enabled_item.setFlags(
+                    (enabled_item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    & ~Qt.ItemFlag.ItemIsEditable
+                )
+                enabled_item.setCheckState(
+                    Qt.CheckState.Checked if self.owner.check_enabled(check.id) else Qt.CheckState.Unchecked
+                )
+                enabled_item.setData(Qt.ItemDataRole.UserRole, check.id)
+                self.checks_table.setItem(row, 1, enabled_item)
+
+                self.checks_table.setItem(row, 2, QTableWidgetItem(check.category))
+                self.checks_table.setItem(row, 3, QTableWidgetItem(check.result_class))
+        finally:
+            self.checks_table.blockSignals(False)
+        enabled_count = len(self.owner.enabled_check_ids())
+        self.checks_status_label.setText(f"{enabled_count} of {len(CHECKS)} checks enabled")
+
+    def _check_item_changed(self, item):
+        if item is None or item.column() != 1:
+            return
+        check_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if check_id not in CHECK_BY_ID:
+            return
+        enabled = item.checkState() == Qt.CheckState.Checked
+        if self.owner.set_check_enabled(check_id, enabled, persist=True):
+            self.checks_changed = True
+        self.checks_status_label.setText(f"{len(self.owner.enabled_check_ids())} of {len(CHECKS)} checks enabled")
+
+    def _set_all_checks_enabled(self, enabled):
+        if self.owner.set_all_checks_enabled(bool(enabled), persist=True):
+            self.checks_changed = True
+        self._refresh_checks_table()
+
     def _layout_changed(self, text):
         self.owner.set_details_orientation(str(text).strip().lower(), persist=True)
 
@@ -744,12 +865,14 @@ class ProblemFinder(BaseInspectorTab):
         self._applet_active = True
 
         self._settings_obj = QSettings(ORG_NAME, SETTINGS_NAME)
+        self.disabled_checks = self._load_disabled_checks()
+        self.show_findings_only = self._load_findings_only()
         self.favourites = self._load_favourites()
         self.user_sort_column, self.user_sort_order = self._load_sort()
 
         # Exact agreed top-right action order: Scan -> Privileged -> Options.
         self.refresh_btn.setText("Scan")
-        self.refresh_btn.setToolTip("Run the complete Problem Finder catalogue scan.")
+        self.refresh_btn.setToolTip("Run the enabled Problem Finder checks.")
         self.privileged_btn = QPushButton("Privileged: Off")
         self.privileged_btn.setToolTip(
             "Start or end the optional in-place privileged read-only Problem Finder collector. "
@@ -827,10 +950,10 @@ class ProblemFinder(BaseInspectorTab):
         self._load_details_visibility()
         self._install_shortcuts()
 
-        self.modules_data = [self._not_scanned_record(check) for check in CHECKS]
+        self.modules_data = [self._not_scanned_record(check) for check in self.enabled_checks()]
         self.stats_label.setText("Findings: Not scanned")
         self.stats_label.setToolTip("Number of checks in the current scan whose Findings value is greater than 0.")
-        self.status_lbl.setText("Not scanned. Press Scan to assess all Problem Finder checks.")
+        self.status_lbl.setText(f"Not scanned. Press Scan to assess the {len(self.modules_data)} enabled Problem Finder checks.")
         self._priv_timer = QTimer(self)
         self._priv_timer.setInterval(300)
         self._priv_timer.timeout.connect(self._update_privilege_ui)
@@ -860,6 +983,74 @@ class ProblemFinder(BaseInspectorTab):
 
     def _settings(self):
         return QSettings(ORG_NAME, SETTINGS_NAME)
+
+    def _load_disabled_checks(self):
+        raw = self._settings_obj.value("disabled_checks", "", type=str)
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return set()
+        known = {check.id for check in CHECKS}
+        return {check_id for check_id in parsed if check_id in known} if isinstance(parsed, list) else set()
+
+    def _save_disabled_checks(self):
+        settings = self._settings()
+        settings.setValue("disabled_checks", json.dumps(sorted(self.disabled_checks)))
+        settings.sync()
+
+    def check_enabled(self, check_id):
+        return str(check_id) in CHECK_BY_ID and str(check_id) not in self.disabled_checks
+
+    def enabled_checks(self):
+        return [check for check in CHECKS if check.id not in self.disabled_checks]
+
+    def enabled_check_ids(self):
+        return [check.id for check in self.enabled_checks()]
+
+    def set_check_enabled(self, check_id, enabled, *, persist=True):
+        check_id = str(check_id)
+        if check_id not in CHECK_BY_ID:
+            return False
+        before = set(self.disabled_checks)
+        if enabled:
+            self.disabled_checks.discard(check_id)
+        else:
+            self.disabled_checks.add(check_id)
+        changed = self.disabled_checks != before
+        if changed and persist:
+            self._save_disabled_checks()
+        return changed
+
+    def set_all_checks_enabled(self, enabled, *, persist=True):
+        target = set() if enabled else {check.id for check in CHECKS}
+        changed = target != self.disabled_checks
+        if changed:
+            self.disabled_checks = target
+            if persist:
+                self._save_disabled_checks()
+        return changed
+
+    def _load_findings_only(self):
+        value = self._settings_obj.value("show_findings_only", False)
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    def set_findings_only(self, enabled, *, persist=True):
+        self.show_findings_only = bool(enabled)
+        if persist:
+            settings = self._settings()
+            settings.setValue("show_findings_only", self.show_findings_only)
+            settings.sync()
+        self.filter_modules(preserve_id=self._selected_id())
+
+    def toggle_findings_only(self):
+        self.set_findings_only(not self.show_findings_only, persist=True)
+        self.set_status(
+            "Findings-only filter enabled." if self.show_findings_only else "Findings-only filter disabled."
+        )
 
     def _load_favourites(self):
         raw = self._settings_obj.value("favourite_checks", "", type=str)
@@ -919,6 +1110,7 @@ class ProblemFinder(BaseInspectorTab):
         self._shortcuts = []
         for sequence, callback in (
             ("Shift+F5", self._trigger_scan_shortcut),
+            ("Ctrl+F", self.toggle_findings_only),
             ("Ctrl+L", self.toggle_details_orientation),
             ("F3", self.toggle_details_visibility),
             ("Ctrl+/", self.show_options),
@@ -984,7 +1176,10 @@ class ProblemFinder(BaseInspectorTab):
         self.set_status("Layout changed to Vertical." if target == "vertical" else "Layout changed to Horizontal.")
 
     def show_options(self, initial_tab=0):
-        ProblemFinderOptionsDialog(self, initial_tab=initial_tab).exec()
+        dialog = ProblemFinderOptionsDialog(self, initial_tab=initial_tab)
+        dialog.exec()
+        if dialog.checks_changed:
+            self._invalidate_for_check_configuration_change()
         self._update_privilege_ui(force=True)
 
     def _toggle_favourite(self, check_id):
@@ -1024,6 +1219,10 @@ class ProblemFinder(BaseInspectorTab):
         return record.get("id") if record else None
 
     def _matches_filter(self, record, query, selected_category, selected_status):
+        if self.show_findings_only:
+            if record.get("state") != "observed" or int(record.get("issues", 0) or 0) <= 0:
+                return False
+
         if selected_category == "Favourites":
             if record.get("id") not in self.favourites:
                 return False
@@ -1143,7 +1342,9 @@ class ProblemFinder(BaseInspectorTab):
                 self.table.setItem(row, col, item)
 
         self._update_sort_indicator()
-        filtered = bool(query or selected_category != "All Categories" or selected_status != "All Status")
+        filtered = bool(
+            query or selected_category != "All Categories" or selected_status != "All Status" or self.show_findings_only
+        )
         self.filter_status_lbl.setText(f"(Showing {len(matches)} of {len(self.modules_data)} checks)" if filtered else "")
 
         # Correct selection -> visible inventory -> Metadata Details linkage.
@@ -1189,11 +1390,11 @@ class ProblemFinder(BaseInspectorTab):
 
     def _scanning_records(self):
         rows = []
-        for check in CHECKS:
+        for check in self.enabled_checks():
             r = self._not_scanned_record(check)
             r["state"] = "scanning"
             r["scope"] = "Current scan"
-            r["note"] = "Global Problem Finder scan is in progress."
+            r["note"] = "Problem Finder scan is in progress."
             rows.append(r)
         return rows
 
@@ -1208,9 +1409,10 @@ class ProblemFinder(BaseInspectorTab):
         self.stats_label.setText("Findings: …")
         self.privileged_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
-        self.set_status(f"Scanning all {len(CHECKS)} Problem Finder checks...")
+        check_ids = self.enabled_check_ids()
+        self.set_status(f"Scanning {len(check_ids)} enabled Problem Finder checks...")
         self.filter_modules(preserve_id=None)
-        self.worker = ScanWorker(self.privilege if self.privilege.enabled else None, self)
+        self.worker = ScanWorker(check_ids, self.privilege if self.privilege.enabled else None, self)
         self.worker.complete.connect(self._scan_finished)
         self.worker.finished.connect(self._worker_finished)
         self.worker.start()
@@ -1225,14 +1427,16 @@ class ProblemFinder(BaseInspectorTab):
         self.refresh_btn.setEnabled(True)
         self.export_btn.setEnabled(True)
         if error:
-            self.modules_data = [self._not_scanned_record(check) for check in CHECKS]
+            self.modules_data = [self._not_scanned_record(check) for check in self.enabled_checks()]
             self.scanned_at = None
             self.stats_label.setText("Findings: Not scanned")
             self.set_status(f"Scan failed: {error}")
             self._update_privilege_ui(force=True); self.filter_modules(); return
 
         by_id = {r.get("id"): dict(r) for r in rows}
-        self.modules_data = [by_id.get(check.id, self._not_scanned_record(check)) for check in CHECKS]
+        self.modules_data = [
+            by_id.get(check.id, self._not_scanned_record(check)) for check in self.enabled_checks()
+        ]
         self.scanned_at = _now_text()
         observed = sum(1 for r in self.modules_data if r.get("state") == "observed")
         restricted = sum(1 for r in self.modules_data if r.get("state") == "restricted")
@@ -1252,12 +1456,17 @@ class ProblemFinder(BaseInspectorTab):
 
     def _invalidate_for_access_change(self, message):
         self.scanned_at = None
-        self.modules_data = [self._not_scanned_record(check) for check in CHECKS]
+        self.modules_data = [self._not_scanned_record(check) for check in self.enabled_checks()]
         self.stats_label.setText("Findings: Not scanned")
         self.refresh_btn.setText("Scan")
         self.clear_info()
         self.filter_modules(preserve_id=None)
         self.set_status(message)
+
+    def _invalidate_for_check_configuration_change(self):
+        self._invalidate_for_access_change(
+            f"Check configuration changed — current dataset cleared. Press Scan to assess the {len(self.enabled_check_ids())} enabled checks."
+        )
 
     def _apply_access_theme(self):
         # Match the established Kernel Ring Buffer / Initramfs access-status palette
@@ -1285,9 +1494,11 @@ class ProblemFinder(BaseInspectorTab):
         ok, why = self.privilege.availability()
         if not ok:
             self._update_privilege_ui(force=True)
-            dialog = ProblemFinderOptionsDialog(self, initial_tab=1)
+            dialog = ProblemFinderOptionsDialog(self, initial_tab=2)
             dialog.helper_access_label.setText(f"Privileged access: Unavailable — {why}")
             dialog.exec()
+            if dialog.checks_changed:
+                self._invalidate_for_check_configuration_change()
             self._update_privilege_ui(force=True)
             return
         self.privilege.start_async()

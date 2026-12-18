@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "linspectacles-problem-finder",
   "name": "Problem Finder",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "author": "brunonlinespace",
   "editor": "brunonlinespace",
   "publisher": "brunonlinespace",
@@ -10,7 +10,7 @@
   "entrypoint": "problem_finder/applet.py",
   "factory": "create_applet",
   "standalone": "standalone.py",
-  "description": "Read-only explicit global scan of the Problem Finder catalogue, with one searchable/filterable inventory, persistent favourites, Metadata Details, findings counter, and Kernel Ring Buffer-style in-place privileged inspection with per-check helper provenance.",
+  "description": "Read-only explicit scan of the configured Problem Finder check set, with one searchable/filterable inventory, persistent favourites, Metadata Details, findings counter, and Kernel Ring Buffer-style in-place privileged inspection with per-check helper provenance.",
   "platforms": [
     "linux"
   ],
@@ -31,8 +31,8 @@
       {
         "id": "linspectacles_problem_finder_sensitive_checks",
         "label": "Problem Finder privilege-sensitive checks",
-        "standard": "Runs the complete Problem Finder catalogue with ordinary access.",
-        "elevated": "While in-place privilege is active, the same global scan acquires the fixed privilege-sensitive checks through the verified root-owned helper.",
+        "standard": "Runs the enabled Problem Finder checks with ordinary access.",
+        "elevated": "While in-place privilege is active, the same configured scan acquires the enabled privilege-sensitive checks through the verified root-owned helper.",
         "kind": "expanded"
       }
     ]

@@ -4,7 +4,7 @@
 
 Problem Finder is a read-only explicit diagnostic scanner built around a fixed **90-check Linux problem catalogue**, presented as one searchable/filterable inventory with persistent Favourites, Metadata Details, findings counts, and optional per-check privileged inspection.
 
-Current release: **0.0.8**
+Current release: **0.0.9**
 
 Repository: <https://github.com/linspectacles/problem-finder>
 
@@ -22,16 +22,17 @@ Repository: <https://github.com/linspectacles/problem-finder>
 
 Problem Finder answers a broad but deliberately evidence-bound question: **which conditions in the current system match this fixed catalogue of Linux problem signals, faults, limits, thresholds and recorded events?**
 
-Unlike a background health monitor, Problem Finder does **nothing until Scan is pressed**. Each Scan assesses the complete 90-check catalogue. Search, Category, Status and Favourites change only what is shown; they never change which checks are acquired.
+Unlike a background health monitor, Problem Finder does **nothing until Scan is pressed**. All 90 checks are enabled by default; each Scan assesses the currently enabled checks. Search, Category, Status, Favourites and the findings-only filter change only what is shown.
 
 It does not compute an overall health score and does not turn every unusual value into a problem. Each check keeps its own source, scope, result, problem condition and evidence in Metadata Details.
 
 ## Highlights
 
-- **90 explicit checks** across **15 categories**.
-- One global **Scan / Scan Again** action; there is no hidden or background scanning.
+- **90 explicit checks** across **15 categories**, all enabled by default.
+- One global **Scan / Scan Again** action for the enabled check set; there is no hidden or background scanning.
 - One inventory with **Favourite, Check, Category, Status, Result, Findings, and Class** columns.
-- Search, Category, Status and Favourites are presentation-only filters.
+- Search, Category, Status, Favourites and **Show only checks with findings** are presentation-only filters.
+- **Configuration → Checks** enables or disables individual checks persistently; disabled checks are not scanned and do not appear in the main inventory.
 - Persistent user Favourites identified by stable check ID.
 - Canonical default ordering is **Check A–Z globally**, independent of Category; deliberate user sorting then persists.
 - `Status`, `Result`, and `Findings` are deliberately separate so a completed result of `0` is not confused with an unavailable check.
@@ -74,7 +75,7 @@ Metadata Details records:
 
 ## The 90-check catalogue
 
-The catalogue below is the actual registry shipped by Problem Finder 0.0.8. Every global Scan assesses all 90 checks; the list is not a menu of optional collectors.
+The catalogue below is the actual registry shipped by Problem Finder 0.0.9. All 90 checks are enabled by default; a Scan assesses the checks currently enabled under **Configuration → Checks**.
 
 ### Boot — 1 check
 
@@ -213,7 +214,7 @@ The catalogue below is the actual registry shipped by Problem Finder 0.0.8. Ever
 
 ## Threshold conventions
 
-Many Problem Finder checks rely on an **explicit kernel-reported condition or counter** rather than a LinSpectacles threshold. Where the applet does use generic local thresholds, 0.0.8 defines:
+Many Problem Finder checks rely on an **explicit kernel-reported condition or counter** rather than a LinSpectacles threshold. Where the applet does use generic local thresholds, 0.0.9 defines:
 
 - **90%** for the common "near limit" capacity threshold.
 - **95%** for swap-use near exhaustion.
@@ -344,9 +345,11 @@ A separate Status selector provides:
 
 **All Status, Not scanned, Observed, Restricted, Unavailable, Failed**
 
-Search, Category, Status and Favourites only filter the current inventory. They never trigger another acquisition and never reduce the global Scan scope.
+Search, Category, Status, Favourites and **Show only checks with findings** only filter the current inventory. They never trigger another acquisition. **Configuration → Checks** is the explicit persistent control for reducing or restoring the Scan scope; all 90 checks are enabled by default.
 
 Clicking the Favourite star or its context-menu action changes the saved Favourite set only. It does not enable/disable a check.
+
+Under **Options... → Configuration**, **Show only checks with findings** can be toggled persistently or with `Ctrl+F`. The immediately following **Checks** tab mirrors the Hub Applets enable/disable pattern for the 90 Problem Finder checks and provides **Enable All** / **Disable All** controls.
 
 ## Privileged inspection
 
@@ -424,6 +427,7 @@ A finding means only that the defined condition matched the evidence collected b
 | Command | Shortcut |
 | --- | --- |
 | Scan / Scan Again | `Shift+F5` |
+| Toggle findings-only presentation | `Ctrl+F` |
 | Toggle Horizontal / Vertical details | `Ctrl+L` |
 | Show / hide Metadata Details | `F3` |
 | Options | `Ctrl+/` |
@@ -462,7 +466,7 @@ System-installed applets are discovered by the Hub from its system applet store 
 
 ## Source layout and LinSpectacles integration
 
-The supplied 0.0.8 source is contained in:
+The supplied 0.0.9 source is contained in:
 
 ```text
 linspectacles_problem_finder/
